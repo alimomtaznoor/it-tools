@@ -16,7 +16,10 @@ import markdown from 'vite-plugin-vue-markdown';
 import svgLoader from 'vite-svg-loader';
 import { configDefaults } from 'vitest/config';
 
-const baseUrl = process.env.BASE_URL ?? '/';
+// Base path of the deployed site, e.g. /it-tools/ or /it-tools/pr-preview/pr-12/.
+// APP_BASE_URL wins so that BASE_URL can stay free for playwright.config.ts (a full URL there).
+const baseUrl = process.env.APP_BASE_URL ?? process.env.BASE_URL ?? '/';
+const isPreviewBuild = baseUrl.includes('/pr-preview/');
 
 // https://vitejs.dev/config/
 export default defineConfig({
@@ -56,6 +59,11 @@ export default defineConfig({
     VitePWA({
       registerType: 'autoUpdate',
       strategies: 'generateSW',
+      workbox: {
+        // The production service worker's scope also covers /pr-preview/...;
+        // it must not answer navigations there with production's index.html.
+        navigateFallbackDenylist: isPreviewBuild ? [] : [/\/pr-preview\//],
+      },
       manifest: {
         name: 'IT Tools',
         description: 'Aggregated set of useful tools for developers.',
@@ -67,22 +75,22 @@ export default defineConfig({
         background_color: '#f1f5f9',
         icons: [
           {
-            src: '/favicon-16x16.png',
+            src: `${baseUrl}favicon-16x16.png`,
             type: 'image/png',
             sizes: '16x16',
           },
           {
-            src: '/favicon-32x32.png',
+            src: `${baseUrl}favicon-32x32.png`,
             type: 'image/png',
             sizes: '32x32',
           },
           {
-            src: '/android-chrome-192x192.png',
+            src: `${baseUrl}android-chrome-192x192.png`,
             sizes: '192x192',
             type: 'image/png',
           },
           {
-            src: '/android-chrome-512x512.png',
+            src: `${baseUrl}android-chrome-512x512.png`,
             sizes: '512x512',
             type: 'image/png',
             purpose: 'any maskable',

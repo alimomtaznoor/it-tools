@@ -1,0 +1,70 @@
+name: Preview
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, closed]
+
+permissions: {}
+
+concurrency:
+  group: preview-pr-${{ github.event.pull_request.number }}
+  # a newer push replaces the deploy in progress; the clean-up after closing waits for it instead
+  cancel-in-progress: ${{ github.event.action != 'closed' }}
+
+env:
+  TARGET: pr-preview/pr-${{ github.event.pull_request.number }}
+  PREVIEW_PATH: /${{ github.event.repository.name }}/pr-preview/pr-${{ github.event.pull_request.number }}/
+  PREVIEW_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/pr-preview/pr-${{ github.event.pull_request.number }}/
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+  MARKER: '<!-- pr-preview -->'
+
+jobs:
+  deploy:
+    # same-repository branches only: fork pull requests get a read-only token and no preview
+    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: ./.github/actions/setup
+      - run: pnpm build && node scripts/ci/prepare-pages.mjs dist "$HEAD_SHA"
+        env:
+          APP_BASE_URL: ${{ env.PREVIEW_PATH }}
+      - run: scripts/ci/deploy-pages.sh publish "$TARGET" dist
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: pnpm exec playwright install --with-deps chromium && node scripts/ci/check-deploy.mjs "$PREVIEW_URL" "$HEAD_SHA"
+      - run: |
+          scripts/ci/preview-comment.sh "Preview of \`$HEAD_SHA\`: $PREVIEW_URL"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+
+  remove:
+    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: scripts/ci/deploy-pages.sh remove "$TARGET"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: |
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "${PREVIEW_URL}version.json?t=$(date +%s)")
+            [ "$code" = 404 ] && exit 0
+            sleep 10
+          done
+          echo "preview still answers $code"; exit 1
+      - run: scripts/ci/preview-comment.sh "The preview of this pull request was removed."
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
