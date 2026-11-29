@@ -1,90 +1,148 @@
-name: CI
+# Checks of every pull request and of every push to main, plus the preview of pull requests.
+# Production is deployed by deploy-production.yml once this workflow succeeded on main. See docs/ci.md.
+name: ci
 
 on:
   pull_request:
   push:
-    branches: [main]
+    branches:
+      - main
 
+# Nothing by default: every job lists what it needs.
 permissions: {}
 
 concurrency:
-  # one group per pull request (newer push cancels the older run); runs on main are never cancelled
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  # One run at a time per pull request: a new push cancels everything still running for the previous one.
+  # Runs on main get a group of their own, they are neither cancelled nor queued.
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Decides what this run has to do. It always runs, so that `ci` below always reports.
   changes:
-    runs-on: ubuntu-latest
+    name: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       pull-requests: read
     outputs:
-      code: ${{ steps.filter.outputs.code }}
+      # false when a pull request only touches documentation: the code jobs are skipped.
+      code: ${{ steps.detect.outputs.code }}
+      # true when the pull request gets a preview: it changes code and its branch lives in this repository.
+      preview: ${{ steps.detect.outputs.preview }}
     steps:
-      - id: filter
+      - name: Detect what changed
+        id: detect
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SAME_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           code=true
-          if [ "${{ github.event_name }}" = pull_request ]; then
-            files=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[].filename')
-            if [ -n "$files" ] && ! echo "$files" | grep -qvE '\.md$'; then code=false; fi
+          preview=false
+
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            # Every file of the pull request (not only of the last push), with the previous name of renamed files.
+            if files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" \
+                 --jq '.[] | .filename, (.previous_filename // empty)')" && [[ -n "$files" ]]; then
+              # Documentation: markdown files outside of src/ (the markdown files below src/ are compiled into the
+              # application). The API lists at most 3000 files: a pull request that large is treated as code.
+              if (( $(wc -l <<<"$files") < 3000 )) \
+                 && ! grep --quiet --invert-match --ignore-case --extended-regexp '\.(md|markdown)$' <<<"$files" \
+                 && ! grep --quiet --extended-regexp '^src/' <<<"$files"; then
+                code=false
+              fi
+            else
+              echo "::warning::Could not list the files of the pull request, running every job."
+            fi
+
+            if [[ "$code" == true && "$SAME_REPOSITORY" == true ]]; then
+              preview=true
+            fi
           fi
+
           echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "preview=$preview" >> "$GITHUB_OUTPUT"
+          echo "code: $code, preview: $preview"
 
   lint:
+    name: lint
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
       - run: pnpm lint
 
   typecheck:
+    name: typecheck
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
       - run: pnpm typecheck
 
   unit:
+    name: unit
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
-      - run: pnpm test
+      # "run": a single pass, never the watch mode.
+      - run: pnpm test:unit run
 
+  # Builds the application the way the e2e tests expect it (served from /), and hands it over to them.
   build:
+    name: build
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
       - run: pnpm build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist
+          name: app-dist
           path: dist
-          retention-days: 1
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
 
+  # The whole Playwright suite, one job per browser (the projects of playwright.config.ts).
   e2e:
+    name: e2e (${{ matrix.browser }})
     needs: [changes, build]
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
     strategy:
@@ -93,84 +151,272 @@ jobs:
         browser: [chromium, firefox, webkit]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - uses: ./.github/actions/setup-playwright
+        with:
+          browser: ${{ matrix.browser }}
+      - name: Download the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app-dist
           path: dist
-      - run: pnpm exec playwright install --with-deps ${{ matrix.browser }}
-      - run: pnpm exec playwright test --project=${{ matrix.browser }} --reporter=blob
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # The tests start `vite preview` on the downloaded build themselves (see playwright.config.ts).
+      - name: Run the tests
+        env:
+          PLAYWRIGHT_BLOB_OUTPUT_NAME: report-${{ matrix.browser }}.zip
+        run: pnpm exec playwright test --project=${{ matrix.browser }}
+      - name: Upload the report of this browser
         if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: blob-report-${{ matrix.browser }}
           path: blob-report
-          retention-days: 1
+          if-no-files-found: warn
+          retention-days: 3
+          overwrite: true
 
+  # One html report for all the e2e jobs, whether they passed or not.
   e2e-report:
+    name: e2e report
     needs: [changes, e2e]
     if: ${{ !cancelled() && needs.changes.outputs.code == 'true' && needs.e2e.result != 'skipped' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download the reports of every browser
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: blob-report-*
           path: all-blob-reports
           merge-multiple: true
-      - run: pnpm exec playwright merge-reports --reporter html ./all-blob-reports
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Merge them into a single html report
+        env:
+          PLAYWRIGHT_HTML_OPEN: never
+        run: |
+          if compgen -G 'all-blob-reports/*.zip' > /dev/null; then
+            pnpm exec playwright merge-reports --reporter html ./all-blob-reports
+          else
+            # Every e2e job stopped before running a test (e.g. a browser could not be installed).
+            echo "::warning::No e2e job produced a report, see their logs."
+            mkdir -p playwright-report
+            echo '<!doctype html><title>Playwright report</title><p>No e2e job produced a report: they stopped before running any test. See the logs of the e2e jobs of this workflow run.</p>' > playwright-report/index.html
+          fi
+      - name: Upload the html report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-report
           path: playwright-report
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
 
-  ci:
-    needs: [changes, lint, typecheck, unit, build, e2e, e2e-report]
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    steps:
-      - env:
-          RESULTS: ${{ toJSON(needs) }}
-          CODE: ${{ needs.changes.outputs.code }}
-        run: |
-          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          if echo "$RESULTS" | jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' >/dev/null; then exit 1; fi
-          # a skipped job is fine only for a docs-only change
-          if [ "$CODE" = true ] && echo "$RESULTS" | jq -e 'any(.[]; .result == "skipped")' >/dev/null; then exit 1; fi
-          if [ "$CODE" != true ] && [ "$CODE" != false ]; then exit 1; fi
+  # --- Preview of the pull request (branches of this repository only) -----------------------------------------------
+  # Split in jobs so that the application's code and its dependencies never run next to a token that can write:
+  #   preview-build (read only, installs and builds) -> preview-deploy (write, only runs the pipeline scripts to
+  #   copy the files) -> preview-verify (read only) -> preview-comment (may only write to the pull request)
 
-  deploy-production:
-    needs: ci
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    concurrency:
-      group: pages-production
-      cancel-in-progress: false
+  preview-build:
+    name: preview / build
+    needs: changes
+    if: needs.changes.outputs.preview == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      url: ${{ steps.build.outputs.url }}
+    steps:
+      # The preview shows the head commit of the pull request, not its merge with the base branch.
+      - name: Checkout the head commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      # The pipeline itself (actions and scripts) comes from the commit this workflow runs for.
+      - name: Checkout the pipeline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: .ci
+          sparse-checkout: /.github/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: ./.ci/.github/actions/setup
+      - name: Build the preview
+        id: build
+        uses: ./.ci/.github/actions/pages-build
+        with:
+          target: preview
+          sha: ${{ github.event.pull_request.head.sha }}
+          pr-number: ${{ github.event.pull_request.number }}
+
+  preview-deploy:
+    name: preview / deploy
+    needs: [changes, preview-build]
+    if: needs.changes.outputs.preview == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # push the preview to the gh-pages branch
+      pages: write # check that GitHub Pages serves that branch, request a build if none started
+      pull-requests: read # check that the pull request is still open
+    # Shared with preview-cleanup.yml: the removal of a preview waits for a deployment in progress, and vice versa.
+    concurrency:
+      group: pages-preview-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
     env:
-      SITE_PATH: /${{ github.event.repository.name }}/
-      SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Checkout the pipeline scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: /.github/scripts/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Download the site
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pages-site
+          path: site
+      - name: Publish to gh-pages
+        id: publish
+        run: |
+          # A pull request closed (or pushed to again) in the meantime must not get this preview back.
+          current="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '"\(.state) \(.head.sha)"')"
+          if [[ "$current" != "open ${HEAD_SHA}" ]]; then
+            echo "::notice::Pull request #${PR_NUMBER} is now '${current}': ${HEAD_SHA} is not deployed."
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          PAGES_SHA="$HEAD_SHA" bash .github/scripts/pages-publish.sh preview "$PR_NUMBER" site
+      - name: Check the GitHub Pages configuration
+        if: steps.publish.outputs.published == 'true'
+        run: bash .github/scripts/check-pages-config.sh
+      - name: Make sure GitHub Pages builds the branch
+        if: steps.publish.outputs.published == 'true'
+        run: bash .github/scripts/ensure-pages-build.sh
+
+  preview-verify:
+    name: preview / verify
+    needs: [changes, preview-build, preview-deploy]
+    if: needs.changes.outputs.preview == 'true' && needs.preview-deploy.outputs.published == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - id: tip
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - uses: ./.github/actions/setup-playwright
+        with:
+          browser: chromium
+      - name: Verify the preview in a browser
+        env:
+          SITE_URL: ${{ needs.preview-build.outputs.url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node .github/scripts/verify-deployment.mjs --url "$SITE_URL" --sha "$HEAD_SHA"
+
+  preview-comment:
+    name: preview / comment
+    needs: [changes, preview-build, preview-deploy, preview-verify]
+    # Also when the verification failed: the comment then says so.
+    if: ${{ !cancelled() && needs.changes.outputs.preview == 'true' && needs.preview-deploy.outputs.published == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write # create or edit the preview comment
+    steps:
+      - name: Checkout the pipeline scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: /.github/scripts/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Create or update the preview comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SITE_URL: ${{ needs.preview-build.outputs.url }}
+          STATE: ${{ needs.preview-verify.result == 'success' && 'deployed' || 'unverified' }}
+        run: bash .github/scripts/preview-comment.sh "$PR_NUMBER" "$STATE" "$SITE_URL" "$HEAD_SHA"
+
+  # --- The only check a branch protection rule needs to require ----------------------------------------------------
+  # Green when every job that had to run succeeded, red when any job failed or was cancelled.
+  ci:
+    name: ci
+    needs:
+      - changes
+      - lint
+      - typecheck
+      - unit
+      - build
+      - e2e
+      - e2e-report
+      - preview-build
+      - preview-deploy
+      - preview-verify
+      - preview-comment
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check the result of every job
+        env:
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          # an older commit whose checks finished late must not replace a newer deploy
-          tip=$(git ls-remote origin refs/heads/main | cut -f1)
-          if [ "$tip" = "$GITHUB_SHA" ]; then echo "deploy=true" >> "$GITHUB_OUTPUT"; else echo "main is already at $tip, skipping"; echo "deploy=false" >> "$GITHUB_OUTPUT"; fi
-      - if: steps.tip.outputs.deploy == 'true'
-        uses: ./.github/actions/setup
-      - if: steps.tip.outputs.deploy == 'true'
-        run: pnpm build && node scripts/ci/prepare-pages.mjs dist "$GITHUB_SHA"
-        env:
-          APP_BASE_URL: ${{ env.SITE_PATH }}
-      - if: steps.tip.outputs.deploy == 'true'
-        run: scripts/ci/deploy-pages.sh publish . dist
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-      - if: steps.tip.outputs.deploy == 'true'
-        run: pnpm exec playwright install --with-deps chromium && node scripts/ci/check-deploy.mjs "$SITE_URL" "$GITHUB_SHA"
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+
+          failed=false
+          result() { jq -r --arg job "$1" '.[$job].result' <<<"$NEEDS"; }
+          output() { jq -r --arg job "$1" --arg name "$2" '.[$job].outputs[$name] // ""' <<<"$NEEDS"; }
+          require() {
+            local job
+            for job in "$@"; do
+              # Failed and cancelled jobs are reported below, whether they were required or not.
+              if [[ "$(result "$job")" == skipped ]]; then
+                echo "::error::The job '$job' had to run but was skipped."
+                failed=true
+              fi
+            done
+          }
+
+          # A job that did run must not have failed or been cancelled, whatever it is.
+          while read -r job outcome; do
+            if [[ "$outcome" != success && "$outcome" != skipped ]]; then
+              echo "::error::The job '$job' ended as '$outcome'."
+              failed=true
+            fi
+          done < <(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<<"$NEEDS")
+
+          # A job may only be skipped when this run did not have to do it.
+          require changes
+          if [[ "$(output changes code)" != false ]]; then
+            require lint typecheck unit build e2e e2e-report
+          fi
+          if [[ "$(output changes preview)" == true ]]; then
+            require preview-build preview-deploy
+          fi
+          if [[ "$(output preview-deploy published)" == true ]]; then
+            require preview-verify preview-comment
+          fi
+
+          if [[ "$failed" == true ]]; then
+            exit 1
+          fi
+          echo "All the required jobs succeeded."

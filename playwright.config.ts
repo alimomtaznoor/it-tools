@@ -19,7 +19,8 @@ export default defineConfig({
   /* Opt out of parallel tests on CI. */
   workers: isCI ? 1 : undefined,
   /* Reporter to use. See https://playwright.dev/docs/test-reporters */
-  reporter: 'html',
+  /* On CI every e2e job writes a blob report; they are merged into a single HTML report afterwards (see .github/workflows/ci.yml). */
+  reporter: isCI ? [['list'], ['github'], ['blob']] : 'html',
   /* Shared settings for all the projects below. See https://playwright.dev/docs/api/class-testoptions. */
   use: {
     /* Base URL to use in actions like `await page.goto('/')`. */
@@ -42,7 +43,13 @@ export default defineConfig({
 
     {
       name: 'firefox',
-      use: { ...devices['Desktop Firefox'] },
+      use: {
+        ...devices['Desktop Firefox'],
+        // Some tests read the result right after typing, without waiting for the page to update. Firefox answers
+        // fast enough to lose that race about every other run (list-converter); a small pause between the actions
+        // makes these tests reliable.
+        launchOptions: { slowMo: 50 },
+      },
     },
 
     {

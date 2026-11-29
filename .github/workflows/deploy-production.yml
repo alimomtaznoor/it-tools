@@ -1,0 +1,189 @@
+# Deploys main to https://<owner>.github.io/<repository>/ (the root of the gh-pages branch).
+#  - Automatically, once the ci workflow succeeded for a push to main.
+#  - Manually ("Run workflow"), to deploy a given commit of main again: this is how production is rolled back.
+# See docs/ci.md.
+name: deploy-production
+
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch'
+      && format('Deploy {0} to production (manual)', inputs.sha || 'the tip of main')
+      || format('Deploy {0} to production', github.event.workflow_run.head_sha) }}
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit of main to deploy (full sha). Empty deploys the tip of main.
+        required: false
+        type: string
+
+permissions: {}
+
+# Deployments run one after the other, from the build to the verification, and are never cancelled once started.
+# When several are waiting GitHub only keeps the most recent one: production ends up on the latest commit.
+# Runs that deploy nothing (ci failed, or ran for something else than a push to main of this repository) get a
+# group of their own so that they cannot take the place of a deployment that is waiting.
+concurrency:
+  group: >-
+    ${{ (github.event_name == 'workflow_dispatch'
+          || (github.event.workflow_run.conclusion == 'success'
+              && github.event.workflow_run.event == 'push'
+              && github.event.workflow_run.head_branch == 'main'
+              && github.event.workflow_run.head_repository.full_name == github.repository))
+        && 'pages-production'
+        || format('pages-production-skipped-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  # Decides which commit to deploy, and refuses anything that is not a commit of main.
+  plan:
+    name: plan
+    # `workflow_run` also fires for ci runs of pull requests whose branch is named "main" in a fork: only a
+    # successful run for a push to this repository's main may deploy.
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch'
+          || (github.event.workflow_run.conclusion == 'success'
+              && github.event.workflow_run.event == 'push'
+              && github.event.workflow_run.head_branch == 'main'
+              && github.event.workflow_run.head_repository.full_name == github.repository) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      # Automatic deployments never replace a newer commit by an older one, manual ones may (rollback).
+      allow-older: ${{ github.event_name == 'workflow_dispatch' }}
+    steps:
+      - name: Resolve the commit to deploy
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          INPUT_SHA: ${{ inputs.sha }}
+          CI_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ "$REF" != refs/heads/main ]]; then
+              echo "::error::Run this workflow from the main branch (it was started from ${REF})."
+              exit 1
+            fi
+            sha="${INPUT_SHA//[[:space:]]/}"
+            if [[ -z "$sha" ]]; then
+              sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha')"
+            fi
+          else
+            sha="$CI_SHA"
+          fi
+
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::'${sha}' is not a full commit sha (40 hexadecimal characters)."
+            exit 1
+          fi
+
+          # Only what is (or was) on main goes to production.
+          relation="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${sha}...main" --jq '.status' || echo unknown)"
+          if [[ "$relation" != ahead && "$relation" != identical ]]; then
+            echo "::error::Commit ${sha} is not a commit of main (comparing main to it gives '${relation}')."
+            exit 1
+          fi
+
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Deploying ${sha} to production."
+
+  build:
+    name: build
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      url: ${{ steps.build.outputs.url }}
+    steps:
+      - name: Checkout the commit to deploy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      # The pipeline itself (actions and scripts) always comes from the current main.
+      - name: Checkout the pipeline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: .ci
+          sparse-checkout: /.github/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: ./.ci/.github/actions/setup
+      - name: Build production
+        id: build
+        uses: ./.ci/.github/actions/pages-build
+        with:
+          target: production
+          sha: ${{ needs.plan.outputs.sha }}
+
+  publish:
+    name: publish
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # push production to the gh-pages branch
+      pages: write # check that GitHub Pages serves that branch, request a build if none started
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout the pipeline scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: /.github/scripts/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Download the site
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pages-site
+          path: site
+      # Replaces production and keeps the pull request previews. Skipped (published=false) when production
+      # already serves a newer commit, which happens when two runs finish in the wrong order.
+      - name: Publish to gh-pages
+        id: publish
+        env:
+          PAGES_SHA: ${{ needs.plan.outputs.sha }}
+          PAGES_ALLOW_OLDER: ${{ needs.plan.outputs.allow-older }}
+        run: bash .github/scripts/pages-publish.sh production site
+      - name: Check the GitHub Pages configuration
+        if: steps.publish.outputs.published == 'true'
+        run: bash .github/scripts/check-pages-config.sh
+      - name: Make sure GitHub Pages builds the branch
+        if: steps.publish.outputs.published == 'true'
+        run: bash .github/scripts/ensure-pages-build.sh
+
+  verify:
+    name: verify
+    needs: [plan, build, publish]
+    if: needs.publish.outputs.published == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - uses: ./.github/actions/setup-playwright
+        with:
+          browser: chromium
+      - name: Verify production in a browser
+        env:
+          SITE_URL: ${{ needs.build.outputs.url }}
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: node .github/scripts/verify-deployment.mjs --url "$SITE_URL" --sha "$SHA"

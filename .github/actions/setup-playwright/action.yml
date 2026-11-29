@@ -1,0 +1,33 @@
+name: Setup Playwright
+description: >
+  Install one Playwright browser and the system packages it needs. The browser binaries are cached per Playwright
+  version (the one resolved by the lockfile). Requires the dependencies to be installed (see ../setup).
+
+inputs:
+  browser:
+    description: Browser to install (chromium, firefox or webkit).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve the Playwright version
+      id: playwright
+      shell: bash
+      run: |
+        echo "version=$(pnpm exec playwright --version | awk '{ print $2 }')" >> "$GITHUB_OUTPUT"
+        # Browser builds are specific to the distribution of the runner image (e.g. ubuntu24).
+        echo "image=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
+
+    - name: Cache the browser binaries
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/ms-playwright
+        key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.image }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}-${{ inputs.browser }}
+
+    # Downloads the browser unless the cache had it, and always installs its system packages.
+    - name: Install the browser
+      shell: bash
+      env:
+        BROWSER: ${{ inputs.browser }}
+      run: pnpm exec playwright install --with-deps "$BROWSER"

@@ -1,0 +1,60 @@
+name: Build for GitHub Pages
+description: >
+  Build the application checked out in the workspace for its location on GitHub Pages (production or the preview of
+  a pull request) and upload the result as the "pages-site" artifact. Requires the dependencies to be installed.
+
+inputs:
+  target:
+    description: production or preview.
+    required: true
+  sha:
+    description: Commit checked out in the workspace (full sha), recorded in the build.
+    required: true
+  pr-number:
+    description: Pull request number (previews only).
+    default: ''
+
+outputs:
+  url:
+    description: Url the build is meant to be served from.
+    value: ${{ steps.location.outputs.url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve the location
+      id: location
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        PR_NUMBER: ${{ inputs.pr-number }}
+      run: |
+        echo "base=$(bash "$GITHUB_ACTION_PATH/../../scripts/pages-location.sh" base "$TARGET" "$PR_NUMBER")" >> "$GITHUB_OUTPUT"
+        echo "url=$(bash "$GITHUB_ACTION_PATH/../../scripts/pages-location.sh" url "$TARGET" "$PR_NUMBER")" >> "$GITHUB_OUTPUT"
+
+    # BASE_URL is only set for this step: Playwright reads a variable of the same name for something else.
+    - name: Build
+      shell: bash
+      env:
+        BASE_URL: ${{ steps.location.outputs.base }}
+        VITE_VERCEL_ENV: ${{ inputs.target }}
+        VITE_VERCEL_GIT_COMMIT_SHA: ${{ inputs.sha }}
+      run: pnpm build
+
+    - name: Add what GitHub Pages needs (a page per route, version.json)
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        SHA: ${{ inputs.sha }}
+        PR_NUMBER: ${{ inputs.pr-number }}
+      run: node "$GITHUB_ACTION_PATH/../../scripts/prepare-pages-site.mjs" --dist dist --sha "$SHA" --target "$TARGET" --pr "$PR_NUMBER"
+
+    - name: Upload the site
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: pages-site
+        path: dist
+        include-hidden-files: true
+        if-no-files-found: error
+        retention-days: 3
+        overwrite: true

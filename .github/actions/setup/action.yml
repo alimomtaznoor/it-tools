@@ -1,13 +1,29 @@
 name: Setup
-description: Node from .nvmrc, pnpm from package.json, dependencies from the lockfile (cached).
+description: >
+  Install pnpm (version from the "packageManager" field of package.json), Node.js (version from .nvmrc) and the
+  dependencies, sharing the pnpm store between all jobs through the Actions cache.
+
+inputs:
+  install:
+    description: Whether to install the dependencies.
+    default: 'true'
+
 runs:
   using: composite
   steps:
-    - run: corepack enable
-      shell: bash
-    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+    # No version input: the action reads "packageManager" from package.json.
+    - name: Install pnpm
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+    # The cache key is derived from pnpm-lock.yaml, so every job restores the same pnpm store.
+    - name: Install Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
         node-version-file: .nvmrc
         cache: pnpm
-    - run: pnpm install --frozen-lockfile
+        cache-dependency-path: pnpm-lock.yaml
+
+    - name: Install dependencies
+      if: inputs.install == 'true'
       shell: bash
+      run: pnpm install --frozen-lockfile

@@ -1,0 +1,102 @@
+# Removes the preview of a pull request once it is merged or closed. See docs/ci.md.
+name: preview-cleanup
+
+on:
+  # `pull_request_target` and not `pull_request`: it also fires when the pull request has merge conflicts, and it
+  # runs the workflow and the scripts of the base branch. No code of the pull request is checked out or executed.
+  pull_request_target:
+    types: [closed]
+  # Safety net for previews that were not removed when their pull request was closed (a failed or missed run).
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  remove:
+    name: remove the preview
+    # Pull requests from forks never get a preview: nothing to remove, and no write token for them.
+    if: >-
+      ${{ github.event_name == 'pull_request_target'
+          && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # remove the preview from the gh-pages branch
+      pull-requests: write # edit the preview comment
+    # Shared with the preview deployment of ci.yml: wait for a deployment in progress instead of racing with it.
+    concurrency:
+      group: pages-preview-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Checkout the pipeline scripts (base branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: /.github/scripts/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Remove the preview from gh-pages
+        id: remove
+        run: bash .github/scripts/pages-publish.sh remove "$PR_NUMBER"
+      - name: Wait until the preview url answers with a 404
+        if: steps.remove.outputs.published == 'true'
+        run: |
+          url="$(bash .github/scripts/pages-location.sh url preview "$PR_NUMBER")"
+          for attempt in $(seq 1 60); do
+            status="$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 20 "$url" || true)"
+            if [[ "$status" == 404 ]]; then
+              echo "${url} answers with a 404."
+              exit 0
+            fi
+            echo "Attempt ${attempt}: ${url} still answers with ${status}."
+            sleep 10
+          done
+          echo "::error::${url} still answers with ${status} ten minutes after the removal of the preview."
+          exit 1
+      - name: Update the preview comment
+        if: ${{ !cancelled() && steps.remove.outputs.published == 'true' }}
+        run: bash .github/scripts/preview-comment.sh "$PR_NUMBER" removed
+
+  sweep:
+    name: remove the previews of closed pull requests
+    if: ${{ github.event_name != 'pull_request_target' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # remove previews from the gh-pages branch
+      pull-requests: write # read the state of pull requests, edit their preview comment
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout the pipeline scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: /.github/scripts/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Remove the previews of pull requests that are not open anymore
+        run: |
+          previews="$(bash .github/scripts/pages-publish.sh list-previews)"
+          closed=()
+          for number in $previews; do
+            # Keep the preview when the state cannot be read: the next run will try again.
+            state="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${number}" --jq '.state' || echo unknown)"
+            echo "Pull request #${number}: ${state}"
+            if [[ "$state" == closed ]]; then
+              closed+=("$number")
+            fi
+          done
+
+          if [[ ${#closed[@]} -eq 0 ]]; then
+            echo "Nothing to remove."
+            exit 0
+          fi
+
+          bash .github/scripts/pages-publish.sh remove "${closed[@]}"
+          for number in "${closed[@]}"; do
+            bash .github/scripts/preview-comment.sh "$number" removed
+          done

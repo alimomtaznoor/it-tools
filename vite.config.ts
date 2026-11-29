@@ -16,10 +16,17 @@ import markdown from 'vite-plugin-vue-markdown';
 import svgLoader from 'vite-svg-loader';
 import { configDefaults } from 'vitest/config';
 
-// Base path of the deployed site, e.g. /it-tools/ or /it-tools/pr-preview/pr-12/.
-// APP_BASE_URL wins so that BASE_URL can stay free for playwright.config.ts (a full URL there).
-const baseUrl = process.env.APP_BASE_URL ?? process.env.BASE_URL ?? '/';
-const isPreviewBuild = baseUrl.includes('/pr-preview/');
+const baseUrl = process.env.BASE_URL ?? '/';
+// The app can be served from a sub path (e.g. GitHub Pages: /it-tools/ and /it-tools/pr-preview/pr-123/).
+const basePath = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
+// Sibling deployments (pull request previews, see docs/ci.md) live in this folder of the deployed app.
+const previewsPath = `${basePath}pr-preview/`;
+// Commit the build was made from. Exposed as a meta tag so that a deployment can be identified from the served HTML.
+const commitSha = process.env.VITE_VERCEL_GIT_COMMIT_SHA;
+
+function escapeRegExp(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 // https://vitejs.dev/config/
 export default defineConfig({
@@ -56,13 +63,18 @@ export default defineConfig({
     vueJsx(),
     markdown(),
     svgLoader(),
+    {
+      name: 'it-tools:commit-meta',
+      transformIndexHtml: () =>
+        commitSha ? [{ tag: 'meta', attrs: { name: 'it-tools:commit', content: commitSha }, injectTo: 'head' }] : [],
+    },
     VitePWA({
       registerType: 'autoUpdate',
       strategies: 'generateSW',
       workbox: {
-        // The production service worker's scope also covers /pr-preview/...;
-        // it must not answer navigations there with production's index.html.
-        navigateFallbackDenylist: isPreviewBuild ? [] : [/\/pr-preview\//],
+        // The service worker scope covers everything below the base path, pull request previews included.
+        // Navigations to a preview must hit the network instead of being answered with this build's index.html.
+        navigateFallbackDenylist: [new RegExp(`^${escapeRegExp(previewsPath)}`)],
       },
       manifest: {
         name: 'IT Tools',
@@ -73,24 +85,25 @@ export default defineConfig({
         orientation: 'any',
         theme_color: '#18a058',
         background_color: '#f1f5f9',
+        // Icon paths are relative to the manifest, so that they are resolved under the base path.
         icons: [
           {
-            src: `${baseUrl}favicon-16x16.png`,
+            src: 'favicon-16x16.png',
             type: 'image/png',
             sizes: '16x16',
           },
           {
-            src: `${baseUrl}favicon-32x32.png`,
+            src: 'favicon-32x32.png',
             type: 'image/png',
             sizes: '32x32',
           },
           {
-            src: `${baseUrl}android-chrome-192x192.png`,
+            src: 'android-chrome-192x192.png',
             sizes: '192x192',
             type: 'image/png',
           },
           {
-            src: `${baseUrl}android-chrome-512x512.png`,
+            src: 'android-chrome-512x512.png',
             sizes: '512x512',
             type: 'image/png',
             purpose: 'any maskable',
