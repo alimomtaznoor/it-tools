@@ -1,0 +1,14 @@
+name: Probe
+on:
+  push:
+    branches: [probe]
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: npm init -y >/dev/null && npm install --no-audit --no-fund @playwright/test@1.65.1 >/dev/null && npx playwright install --with-deps chromium >/dev/null
+      - run: node probe.mjs plan.json
